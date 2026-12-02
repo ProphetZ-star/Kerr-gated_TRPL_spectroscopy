@@ -2478,7 +2478,12 @@ class MainWindow(QMainWindow):
             if stage.get('velocity_mm_s') is not None and not self.velocity_edit.hasFocus() and not self._velocity_edited:
                 self.velocity_edit.setText(f"{float(stage['velocity_mm_s']):g}")
             if stage.get('max_velocity_mm_s') is not None:
-                self.velocity_edit.setToolTip(f"Stage velocity (max {float(stage['max_velocity_mm_s']):g} mm/s); press Enter to apply")
+                # The connected stage's maximum, shown with the field: 6 mm/s for the M-414.32S, 100 mm/s for the M-414.3PD.
+                top = float(stage['max_velocity_mm_s'])
+                self.velocity_edit.setToolTip(f"Stage velocity (max {top:g} mm/s); press Enter to apply")
+                self.velocity_field.label.setText(f'Speed · max {top:g}')
+            else:
+                self.velocity_field.label.setText('Speed')
             reversed_delay = stage.get('delay_sign') == -1
             if stage.get('zero_mm') is not None:
                 where = f"t₀ is at {float(stage['zero_mm']):.6f} mm (saved for the next session)"

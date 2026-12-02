@@ -109,6 +109,45 @@ class UnpoweredGCS(FakeGCS):
 
 
 class PIStageTests(unittest.TestCase):
+    def test_servo_move_waits_for_the_stage_to_settle(self):
+        # ON TARGET comes as soon as the profile ends; the encoder still reads 0.019 ps (2.8 um) short and creeps in.
+        controller = FakeGCS()
+        approach = iter([124.9972, 124.9985, 124.9993, 124.9998, 125.0, 125.0, 125.0, 125.0])
+        def read(self, command, base=FakeGCS.ReadGCSCommand):
+            if command.startswith('POS?') and self.writes and self.writes[-1].startswith('MOV'):
+                self.position = next(approach, 125.0)
+            return base(self, command)
+        def commandset(self, command, base=FakeGCS.GcsCommandset):
+            base(self, command)
+            if command.startswith('MOV'):self.position = 124.9972
+        controller.ReadGCSCommand = MethodType(read, controller); controller.GcsCommandset = MethodType(commandset, controller)
+        with patch('serial.Serial', return_value=controller):
+            stage = PIServoStage(dict(transport='serial', port='COM3', baudrate=115200))
+            stage.referenced = True; stage.motor_on = True; controller.servo = True; controller.referenced = True
+            shown = []
+            stop = Event(); wait = stop.wait
+            stop.wait = lambda seconds: (shown.append(stage.position_mm), wait(seconds))[1]  # what a status poll would show
+            stage.move_to(125.0, stop)
+        self.assertAlmostEqual(stage.position_mm, 125.0, places=6)
+        # While settling, the reported position follows the axis in (no jump from the last in-motion reading).
+        settling = [value for value in shown if value is not None and 124.99 < value < 125.0]
+        self.assertGreaterEqual(len(settling), 2, shown)
+        self.assertEqual(settling, sorted(settling), shown)
+
+    def test_velocity_capped_at_the_stage_datasheet_maximum(self):
+        # Controller limit (SPA 0xA) set to 100 mm/s on both: the stepper M-414.32S must still stop at 6 mm/s.
+        for cls, model, stage_model, top in ((PIStage, 'C-663.12', 'M-414.32S', 6.0), (PIServoStage, 'C-863.12', 'M-414.3PD', 100.0)):
+            controller = FakeGCS(model, stage_model)
+            controller.ReadGCSCommand = MethodType(lambda self, command, read=FakeGCS.ReadGCSCommand:
+                                                   'X 0XA=100' if command.startswith('SPA?') else read(self, command), controller)
+            with patch('serial.Serial', return_value=controller):
+                stage = cls(dict(transport='serial', port='COM3', baudrate=115200))
+            self.assertEqual(stage.max_velocity_mm_s, top)
+            result = stage.set_velocity(150.0)
+            self.assertTrue(result['clamped']); self.assertEqual(result['velocity_mm_s'], top); self.assertEqual(result['max_velocity_mm_s'], top)
+            result = stage.set_velocity(top / 2)
+            self.assertFalse(result['clamped']); self.assertEqual(result['velocity_mm_s'], top / 2)
+
     def test_unpowered_stage_reference_says_to_check_the_power_supply(self):
         controller = UnpoweredGCS()
         with patch('serial.Serial', return_value=controller), patch.object(PIServoStage, 'STALL_S', .3):

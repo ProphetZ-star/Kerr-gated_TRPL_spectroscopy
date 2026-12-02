@@ -304,6 +304,8 @@ class PIStage:
     position_sensor=False
     controller_model='C-663.12'
     expected_stage_model='M-414.32S'
+    # Datasheet maximum velocity of the stage (unloaded); the controller's own limit (SPA 0xA) may be set higher.
+    datasheet_max_velocity_mm_s=6.0
     reference_command='FPL'
     reference_target='positive limit switch'
 
@@ -332,7 +334,8 @@ class PIStage:
             self.lower,self.upper=self.read_limits()
             # Motor/reference state is reported, not required: the Reference action activates and references the axis.
             self.motor_on=bool(self.value('SVO?'));self.referenced=self.motor_on and bool(self.value('FRF?'))
-            self.max_velocity_mm_s=self.parameter(0xA)
+            # The lower of the controller limit and the stage's datasheet maximum: a stepper driven faster loses steps.
+            self.max_velocity_mm_s=min(self.parameter(0xA),self.datasheet_max_velocity_mm_s)
             self.velocity_mm_s=self.value('VEL?')
             self.position_mm=self.value('POS?')
         except Exception:self.close();raise
@@ -421,6 +424,29 @@ class PIStage:
         if reference_velocity is None:return max(600.,self.travel_timeout(travel))
         return 30+1.5*travel/max(min(reference_velocity,self.velocity_mm_s),1e-3)
 
+    # After ON TARGET: how close to the target the axis must come (one encoder count of the M-414.3PD), and how long
+    # to wait for it before taking the position as it is.
+    SETTLE_MM=6e-4
+    SETTLE_S=2.0
+
+    def settle_at(self,target,stop):
+        '''POS? once the axis is at rest: three readings 50 ms apart within STILL_MM of each other and within SETTLE_MM
+        of the target, or, after SETTLE_S, at rest wherever it is (the caller judges how far that is). Every reading goes
+        to position_mm, so the display follows the axis while it settles instead of jumping at the end.'''
+        def read():
+            self.position_mm=self.value('POS?');return self.position_mm
+        readings=[read()]
+        # A stepper's POS? is the step counter: it is the target once ON TARGET, nothing to wait for.
+        if not self.position_sensor:return readings[0]
+        deadline=time.monotonic()+self.SETTLE_S
+        while True:
+            recent=readings[-3:]
+            still=len(recent)==3 and max(recent)-min(recent)<=self.STILL_MM
+            if still and abs(readings[-1]-target)<=self.SETTLE_MM:return readings[-1]
+            if time.monotonic()>deadline and (still or len(readings)>=3):return readings[-1]
+            if stop.wait(.05):raise AcquisitionCancelled()
+            readings.append(read())
+
     def settled_position(self,stop,deadline):
         '''POS? once three readings 50 ms apart agree.'''
         readings=[self.value('POS?')]
@@ -492,9 +518,12 @@ class PIStage:
                     error=self.query('ERR?')
                     raise HardwareError('stage',f'PI move stopped at {self.position_mm:.3f} mm before reaching {target:.3f} mm'+pi_error(error),link=False)
                 if self.value('ONT?'):
-                    # The POS? above was read while still moving; the move may have ended in the ~30 ms before ONT?.
-                    self.position_mm=self.value('POS?')
-                    if abs(self.position_mm-target)>.01:raise HardwareError('stage','PI stopped outside the requested position',link=False)
+                    # ONT? can come before the axis is at rest (a servo controller with no settling window reports
+                    # it when the motion profile ends, the stage still catching up a few um): wait for it to settle.
+                    self.position_mm=self.settle_at(target,stop)
+                    if abs(self.position_mm-target)>.01:
+                        raise HardwareError('stage',f'PI stopped outside the requested position ({self.position_mm:.4f} mm, '
+                                            f'target {target:.4f} mm)',link=False)
                     failed=False
                     return
                 if time.monotonic()>deadline:raise HardwareError('stage','PI move timed out',link=False)
@@ -522,6 +551,7 @@ class PIServoStage(PIStage):
     """C-863.12 / M-414.3PD. POS? reports position from the drive's rotary encoder."""
     controller_model='C-863.12'
     expected_stage_model='M-414.3PD'
+    datasheet_max_velocity_mm_s=100.0
     position_source='rotary_encoder'
     position_sensor=True
     reference_command='FRF'
