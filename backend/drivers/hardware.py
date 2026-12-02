@@ -282,6 +282,21 @@ class AndorSDK2Camera:
         if self.cookie is not None:self.cookie.close();self.cookie=None
 
 
+# PI GCS error codes that point at the hardware rather than at the command, with what to check.
+PI_ERROR_HINTS={
+    '-1024':"motion error: the motor did not follow, so the controller switched the servo off. Check that the stage's own "
+            'power supply is connected and on, that transport locks are removed and that the motor cable is plugged in',
+}
+
+
+def pi_error(code):
+    '''" (controller error N: what to check)" for a PI error code, "" for 0.'''
+    code=str(code).strip()
+    if code in {'','0'}:return ''
+    hint=PI_ERROR_HINTS.get(code)
+    return f' (controller error {code}: {hint})' if hint else f' (controller error {code})'
+
+
 class PIStage:
     """C-663.12 / M-414.32S. POS is the profile-generator step count, not an encoder."""
     source_mode='hardware'
@@ -351,13 +366,15 @@ class PIStage:
         if stop.is_set():raise AcquisitionCancelled()
         if not self.value('SVO?'):
             self.send(f'SVO {self.axis} 1')
-            if self.query('ERR?')!='0':raise HardwareError('stage','PI could not activate the motor',link=False)
+            error=self.query('ERR?')
+            if error!='0':raise HardwareError('stage','PI could not activate the motor'+pi_error(error),link=False)
         self.motor_on=True;self.referenced=False
         deadline=time.monotonic()+self.reference_timeout()
         failed=True
         try:
             self.send(f'{self.reference_command} {self.axis}')
-            if self.query('ERR?')!='0':raise HardwareError('stage','PI rejected the reference move',link=False)
+            error=self.query('ERR?')
+            if error!='0':raise HardwareError('stage','PI rejected the reference move'+pi_error(error),link=False)
             last=self.value('POS?');still_since=time.monotonic()
             while True:
                 if stop.wait(.05):raise AcquisitionCancelled()
@@ -370,7 +387,7 @@ class PIStage:
                 if now-still_since>self.STALL_S:
                     error=self.query('ERR?')
                     raise HardwareError('stage',f'PI reference move stopped at {self.position_mm:.3f} mm without completing'
-                                        +(f' (controller error {error})' if error!='0' else ''),link=False)
+                                        +pi_error(error),link=False)
                 if now>deadline:raise HardwareError('stage','PI reference move timed out',link=False)
             # FRF? can report the reference before the axis has come to rest; read the position once it is still.
             self.position_mm=self.settled_position(stop,deadline)
@@ -461,10 +478,19 @@ class PIStage:
         deadline=time.monotonic()+self.travel_timeout(target-self.position_mm)
         try:
             self.send(f'MOV {self.axis} {target:.12g}')
-            if self.query('ERR?')!='0':raise HardwareError('stage','PI rejected the move; check controller configuration',link=False)
+            error=self.query('ERR?')
+            if error!='0':raise HardwareError('stage','PI rejected the move; check controller configuration'+pi_error(error),link=False)
+            last=self.position_mm;still_since=time.monotonic()
             while True:
                 if stop.is_set():raise AcquisitionCancelled()
                 self.position_mm=self.value('POS?')
+                now=time.monotonic()
+                if abs(self.position_mm-last)>self.STILL_MM:last=self.position_mm;still_since=now
+                elif now-still_since>self.STALL_S and not self.value('ONT?'):
+                    # Standing still short of the target: a motion error switched the servo off. Say why now
+                    # instead of waiting for the timeout.
+                    error=self.query('ERR?')
+                    raise HardwareError('stage',f'PI move stopped at {self.position_mm:.3f} mm before reaching {target:.3f} mm'+pi_error(error),link=False)
                 if self.value('ONT?'):
                     # The POS? above was read while still moving; the move may have ended in the ~30 ms before ONT?.
                     self.position_mm=self.value('POS?')
@@ -483,7 +509,7 @@ class PIStage:
                     error=self.query('ERR?')
                     # C-663 reports 10 for a deliberate HLT. Consume it here so
                     # a subsequent move is not mistaken for a failed command.
-                    if error not in {'0','10'}:raise HardwareError('stage','PI stop reported error '+error,link=False)
+                    if error not in {'0','10'}:raise HardwareError('stage','PI stop reported an error'+pi_error(error),link=False)
                     self.position_mm=self.value('POS?')
                 except HardwareError:raise
                 except Exception as exc:raise HardwareError('stage','Could not confirm the PI stop: '+str(exc)) from exc

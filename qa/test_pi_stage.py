@@ -76,7 +76,61 @@ class FakeGCS:
     close = CloseConnection
 
 
+class UnpoweredGCS(FakeGCS):
+    '''The controller answers, but the stage has no power: nothing moves and a motion error (-1024) is raised.'''
+    def __init__(self, referenced=False):
+        super().__init__()
+        self.referenced = referenced; self.servo = referenced; self.error = '0'; self.target = None
+
+    def ReadGCSCommand(self, command):
+        op = command.split()[0]
+        if op == 'ERR?':
+            error, self.error = self.error, '0'
+            return error
+        if op == 'ONT?':
+            return f'X={int(self.target is None or abs(self.target - self.position) < 1e-6)}'
+        return super().ReadGCSCommand(command)
+
+    def GcsCommandset(self, command):
+        self.writes.append(command)
+        op = command.split()[0]
+        if op == 'SVO':
+            self.servo = True
+        elif op in ('FRF', 'MOV'):
+            self.target = float(command.split()[-1]) if op == 'MOV' else None
+            self.error = '0'   # accepted; the motion error follows once the axis fails to move
+            self._fail = True
+
+    def write(self, data):
+        command = data.decode('ascii').strip()
+        if command.startswith('POS?') and getattr(self, '_fail', False):
+            self.error = '-1024'
+        super().write(data)
+
+
 class PIStageTests(unittest.TestCase):
+    def test_unpowered_stage_reference_says_to_check_the_power_supply(self):
+        controller = UnpoweredGCS()
+        with patch('serial.Serial', return_value=controller), patch.object(PIServoStage, 'STALL_S', .3):
+            stage = PIServoStage(dict(transport='serial', port='COM3', baudrate=115200))
+            with self.assertRaises(HardwareError) as caught:
+                stage.reference(Event())
+        message = str(caught.exception)
+        self.assertIn('-1024', message)
+        self.assertIn('power supply', message)
+        self.assertFalse(stage.referenced)
+
+    def test_unpowered_stage_move_stops_early_with_the_hint(self):
+        controller = UnpoweredGCS(referenced=True)
+        with patch('serial.Serial', return_value=controller), patch.object(PIServoStage, 'STALL_S', .3):
+            stage = PIServoStage(dict(transport='serial', port='COM3', baudrate=115200))
+            stage.referenced = True; stage.motor_on = True
+            with self.assertRaises(HardwareError) as caught:
+                stage.move_to(125.0, Event())
+        message = str(caught.exception)
+        self.assertIn('before reaching 125.000 mm', message)
+        self.assertIn('power supply', message)
+
     def test_servo_usb_connect_reference_and_move(self):
         controller = FakeGCS()
         with patch('backend.drivers.pi_usb.pi_device', return_value=controller) as device:

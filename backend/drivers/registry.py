@@ -96,7 +96,7 @@ def default_registry():
     registry=DriverRegistry()
     registry.register(Driver('pi_c86312','stage','PI C-863.12 · M-414.3PD',('usb','serial'),_servo_stage,
         defaults=dict(transport='usb',axis='',baudrate=38400,baudrates=[9600,19200,38400,115200]),
-        note='Requires C-863.12 configured for M-414.3PD. Position comes from the rotary encoder. Use Reference to enable servo control and find the reference switch. For a USB virtual COM port, choose 115200 baud.'))
+        note="Requires C-863.12 configured for M-414.3PD. Connect the stage's own power supply: unlike the M-414.32S it does not run from the controller alone (without it the controller answers, but referencing fails with error -1024). Position comes from the rotary encoder. Use Reference to enable servo control and find the reference switch. For a USB virtual COM port, choose 115200 baud."))
     registry.register(Driver('pi_c66312','stage','PI C-663.12 · M-414.32S',('usb','serial'),_stage,
         defaults=dict(transport='usb',axis='1',baudrate=38400,baudrates=[9600,19200,38400,115200]),note='Requires C-663.12 configured for M-414.32S. Position is a step count, not an encoder reading. Use Reference in the Delay Stage panel to activate and reference the axis.'))
     registry.register(Driver('andor_sdk2','camera','Andor Newton DU920P · SDK2',('usb',),_camera,defaults=dict(transport='usb')))
