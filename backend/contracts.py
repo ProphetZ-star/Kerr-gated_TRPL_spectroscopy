@@ -31,6 +31,7 @@ class SDKBody(SmallBody):
 
 class PIUSBBody(SmallBody):
     pi_dll: str=Field(default='',max_length=4096)
+    driver: Literal['','pi_c86312','pi_c66312']=''
 
 
 class DeviceNameBody(SmallBody):

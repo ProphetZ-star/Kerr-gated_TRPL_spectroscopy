@@ -288,6 +288,9 @@ class PIStage:
     position_source='controller_step_counter'
     position_sensor=False
     controller_model='C-663.12'
+    expected_stage_model='M-414.32S'
+    reference_command='FPL'
+    reference_target='positive limit switch'
 
     def __init__(self,config):
         self.port=None
@@ -296,27 +299,34 @@ class PIStage:
         try:
             if config.get('transport','serial')=='usb':
                 from .pi_usb import PIUSB
-                self.port=PIUSB(config)
+                self.port=PIUSB(config, self.controller_model)
             else:
                 try:import serial
                 except ImportError as exc:raise ValueError('Install the pyserial dependency to use COM ports') from exc
                 self.port=serial.Serial(config['port'],baudrate=config.get('baudrate',38400),timeout=.5,write_timeout=.5)
             self.identity=self.query('*IDN?')
-            if not re.search(r'\bC-663\.12(?:\b|,)',self.identity,re.I):raise ValueError('Selected controller is not a PI C-663.12: '+self.identity)
+            if not re.search(r'\b'+re.escape(self.controller_model)+r'(?![\w.-])',self.identity,re.I):
+                raise ValueError(f'Selected controller is not a PI {self.controller_model}: {self.identity}')
             axes=self.query('SAI?').split()
             self.axis=config.get('axis','').strip() or (axes[0] if len(axes)==1 else '')
             if not self.axis or self.axis not in axes:raise ValueError('Choose an axis reported by the PI controller: '+', '.join(axes))
             self.stage_model=self.query('CST? '+self.axis).rsplit('=',1)[-1].strip()
-            if not re.search(r'\bM-414\.32S\b',self.stage_model,re.I):raise ValueError('C-663.12 is not configured for M-414.32S. Select the stage in PIMikroMove first: '+self.stage_model)
-            # SVO is motor activation for C-663; it does not imply sensor feedback.
-            self.lower=self.value('TMN?');self.upper=self.value('TMX?')
-            if not 0<self.upper-self.lower<=300.1:raise ValueError('PI controller travel limits are incompatible with the 300 mm M-414.32S')
+            if not re.search(r'\b'+re.escape(self.expected_stage_model)+r'(?![\w.-])',self.stage_model,re.I):
+                raise ValueError(f'{self.controller_model} is not configured for {self.expected_stage_model}. '
+                                 f'Select the stage in PIMikroMove first: {self.stage_model}')
+            self.lower,self.upper=self.read_limits()
             # Motor/reference state is reported, not required: the Reference action activates and references the axis.
             self.motor_on=bool(self.value('SVO?'));self.referenced=self.motor_on and bool(self.value('FRF?'))
             self.max_velocity_mm_s=self.parameter(0xA)
             self.velocity_mm_s=self.value('VEL?')
             self.position_mm=self.value('POS?')
         except Exception:self.close();raise
+
+    def read_limits(self):
+        lower,upper=self.value('TMN?'),self.value('TMX?')
+        if not 0<upper-lower<=300.1:
+            raise HardwareError('stage', f'PI travel limits are incompatible with the 300 mm {self.expected_stage_model}', link=False)
+        return lower,upper
 
     def parameter(self,number):
         answer=self.query(f'SPA? {self.axis} 0x{number:X}')
@@ -346,8 +356,7 @@ class PIStage:
         deadline=time.monotonic()+self.reference_timeout()
         failed=True
         try:
-            # This setup references against the positive limit switch (FPL), not the middle reference switch (FRF).
-            self.send(f'FPL {self.axis}')
+            self.send(f'{self.reference_command} {self.axis}')
             if self.query('ERR?')!='0':raise HardwareError('stage','PI rejected the reference move',link=False)
             last=self.value('POS?');still_since=time.monotonic()
             while True:
@@ -365,7 +374,7 @@ class PIStage:
                 if now>deadline:raise HardwareError('stage','PI reference move timed out',link=False)
             # FRF? can report the reference before the axis has come to rest; read the position once it is still.
             self.position_mm=self.settled_position(stop,deadline)
-            self.lower=self.value('TMN?');self.upper=self.value('TMX?')
+            self.lower,self.upper=self.read_limits()
             failed=False
         # HardwareError is an OSError: without this, every error above was re-reported as a serial failure.
         except HardwareError:raise
@@ -389,7 +398,7 @@ class PIStage:
         readable reference velocity, allow ten minutes rather than risk a timeout halfway.'''
         try:reference_velocity=self.parameter(self.REFERENCE_VELOCITY_PARAMETER)
         except HardwareError:reference_velocity=None
-        # An unknown parameter leaves an error code behind; clear it so FPL's own ERR? check is not misread.
+        # Clear an unknown-parameter error before checking the reference command's own ERR?.
         self.query('ERR?')
         travel=max(self.upper-self.lower,1.)
         if reference_velocity is None:return max(600.,self.travel_timeout(travel))
@@ -481,3 +490,13 @@ class PIStage:
 
     def close(self):
         if self.port is not None:self.port.close();self.port=None
+
+
+class PIServoStage(PIStage):
+    """C-863.12 / M-414.3PD. POS? reports position from the drive's rotary encoder."""
+    controller_model='C-863.12'
+    expected_stage_model='M-414.3PD'
+    position_source='rotary_encoder'
+    position_sensor=True
+    reference_command='FRF'
+    reference_target='reference switch'

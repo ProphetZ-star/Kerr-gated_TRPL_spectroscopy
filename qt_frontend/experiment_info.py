@@ -11,7 +11,9 @@ from PySide6.QtWidgets import QDialog, QWidget, QFrame, QVBoxLayout, QHBoxLayout
 STATUS = {'completed': 'Completed', 'stopped': 'Stopped early', 'error': 'Failed', 'partial': 'Incomplete (the file was not closed)'}
 MODES = {'scan': 'Scan', 'single': 'Single delay', 'repeat': 'Repeat'}
 READOUT = {'fvb': 'Full vertical binning', 'roi': 'Region of interest'}
-POSITION_SOURCES = {'controller': 'Stage controller', 'simulated_controller': 'Simulated controller', 'unavailable': 'Not available'}
+POSITION_SOURCES = {'controller': 'Stage controller', 'controller_step_counter': 'Controller step counter',
+                    'rotary_encoder': 'Rotary encoder', 'simulated_controller': 'Simulated controller',
+                    'unavailable': 'Not available'}
 
 
 def _finite(value):

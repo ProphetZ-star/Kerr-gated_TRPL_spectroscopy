@@ -58,7 +58,8 @@ class DeviceCard(QWidget):
         self.camera_combo = QComboBox(); self.camera_combo.setPlaceholderText('Scan USB to list cameras')
         self.port_combo = QComboBox(); self.port_combo.setEditable(True)
         self.baud_combo = QComboBox(); self.baud_combo.setEditable(True); self.baud_combo.addItems(['38400', '9600', '19200', '115200'])
-        self.axis_edit = QLineEdit('1')
+        self.axis_edit = QLineEdit()
+        self.axis_edit.setPlaceholderText('Auto for a single axis')
         self.pi_dll_edit = QLineEdit(); self.pi_dll_edit.setPlaceholderText('Default PI GCS DLL search path')
         self.dll_directory = QLineEdit(); self.dll_directory.setPlaceholderText('Default Andor SDK2 install folder')
         self.transport = Segmented([('USB', 'usb'), ('RS-232', 'serial')])
@@ -68,10 +69,12 @@ class DeviceCard(QWidget):
         self.advanced = CollapsibleSection('Advanced')
         advanced = QWidget(); grid = QGridLayout(advanced); grid.setContentsMargins(0, 0, 0, 0); grid.setHorizontalSpacing(8); grid.setVerticalSpacing(8); grid.setColumnStretch(1, 1)
         if family == 'stage':
+            self.choose.addWidget(self._field_label('Controller / stage'), 0, 0)
+            self.choose.addWidget(self.driver_combo, 0, 1, 1, 2)
             self.device_key = self._field_label('USB controller')
-            self.choose.addWidget(self.device_key, 0, 0); self.choose.addWidget(self.usb_combo, 0, 1); self.choose.addWidget(self.port_combo, 0, 1); self.choose.addWidget(self.scan_button, 0, 2)
+            self.choose.addWidget(self.device_key, 1, 0); self.choose.addWidget(self.usb_combo, 1, 1); self.choose.addWidget(self.port_combo, 1, 1); self.choose.addWidget(self.scan_button, 1, 2)
             self.baud_key = self._field_label('Baudrate')
-            self.choose.addWidget(self.baud_key, 1, 0); self.choose.addWidget(self.baud_combo, 1, 1, 1, 2)
+            self.choose.addWidget(self.baud_key, 2, 0); self.choose.addWidget(self.baud_combo, 2, 1, 1, 2)
             for row, (text, widget) in enumerate((('Connect via', self.transport), ('Axis', self.axis_edit), ('PI DLL', self.pi_dll_edit))):
                 grid.addWidget(self._field_label(text), row, 0); grid.addWidget(widget, row, 1)
             self.transport.changed.connect(self._transport_changed)
@@ -232,11 +235,14 @@ class DeviceCard(QWidget):
             return
         defaults = driver.get('defaults') or {}
         self.model_value.setText(str(defaults.get('model') or driver.get('label') or '—'))
-        self.axis_edit.setText(str(defaults.get('axis') or '1'))
+        self.axis_edit.setText(str(defaults.get('axis') or ''))
         self.baud_combo.setCurrentText(str(defaults.get('baudrate') or '38400'))
         self.note.setText(str(driver.get('note') or ''))
         self.note.setVisible(bool(driver.get('note')))
         self._transport_changed()
+        if self.family == 'stage':
+            self.usb_combo.clear()
+            self._show_message('')
     def _transport_changed(self, *args):
         transport = self._transport()
         self.interface_value.setText(INTERFACES.get(transport, str(transport).upper()))
@@ -258,17 +264,25 @@ class DeviceCard(QWidget):
     def _find(self):
         self._scanned = True
         if self.family == 'stage' and self._transport() == 'usb':
-            self._show_message('Scanning USB for C-663 controllers…')
+            driver = self.driver_combo.currentData()
+            if not driver:
+                self._show_message('Driver list is not loaded yet', error=True)
+                return
+            self.usb_combo.clear()
+            self._show_message('Scanning USB for the selected controller…')
             self.scan_button.setEnabled(False)
-            self._request('device_pi_usb', {'pi_dll': self.pi_dll_edit.text().strip()}, self._usb_loaded)
+            self._request('device_pi_usb', {'pi_dll': self.pi_dll_edit.text().strip(), 'driver': driver},
+                          lambda result: self._usb_loaded(driver, result))
         elif self.family == 'camera':
             self._show_message('Scanning USB for Andor SDK2 cameras…')
             self.scan_button.setEnabled(False)
             self._request('device_cameras', {'dll_directory': self.dll_directory.text().strip()}, self._cameras_loaded)
         else:
             self._request('device_ports', {}, self._ports_loaded)
-    def _usb_loaded(self, result):
+    def _usb_loaded(self, driver, result):
         self.scan_button.setEnabled(not self._connected() and not self._simulated())
+        if driver != self.driver_combo.currentData() or self._transport() != 'usb':
+            return
         devices = result.get('devices', []) if isinstance(result, dict) else (result or [])
         self.usb_combo.clear()
         for item in devices:
@@ -278,7 +292,7 @@ class DeviceCard(QWidget):
                 self.usb_combo.addItem(str(item), str(item))
         count = self.usb_combo.count()
         if count: self.usb_combo.setCurrentIndex(0)  # a placeholder combo does not auto-select
-        self._show_message(f'Found {count} USB controller' + ('s' if count != 1 else '') if count else 'No C-663 controller found. Check the USB cable and controller power, then scan again.', error=not count)
+        self._show_message(f'Found {count} USB controller' + ('s' if count != 1 else '') if count else 'No matching controller found. Check the USB cable, power and selected model, then scan again.', error=not count)
     def _cameras_loaded(self, result):
         self.scan_button.setEnabled(not self._connected() and not self._simulated())
         cameras = result.get('cameras', []) if isinstance(result, dict) else (result or [])
@@ -309,7 +323,7 @@ class DeviceCard(QWidget):
                 except Exception:
                     raise ValueError('Baudrate must be a whole number')
             data['pi_dll'] = self.pi_dll_edit.text().strip()
-            data['axis'] = self.axis_edit.text().strip() or '1'
+            data['axis'] = self.axis_edit.text().strip()
         elif self.family == 'camera':
             data['dll_directory'] = self.dll_directory.text().strip()
             index = self.camera_combo.currentData()

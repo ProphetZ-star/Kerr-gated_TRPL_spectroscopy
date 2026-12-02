@@ -1,0 +1,198 @@
+"""PI connection, referencing and fallback against fake GCS controllers."""
+from datetime import datetime, timezone
+import os
+from queue import Queue
+from tempfile import TemporaryDirectory
+from threading import Event
+from types import MethodType, SimpleNamespace
+import unittest
+from unittest.mock import patch
+
+from backend.drivers.hardware import AcquisitionCancelled, HardwareError, PIStage, PIServoStage
+from backend.models import RunRequest
+from backend.worker import Engine, shutdown_engine
+from qt_frontend.backend_api import validate_command
+from qt_frontend.window import MainWindow
+
+
+class FakeGCS:
+    def __init__(self, model='C-863.12', stage='M-414.3PD'):
+        self.model = model
+        self.stage = stage
+        self.position = 120.0
+        self.velocity = 10.0
+        self.servo = False
+        self.referenced = False
+        self.writes = []
+        self.closed = False
+        self.reply = b''
+
+    def EnumerateUSB(self, mask):
+        return [f'PI {self.model.split(".")[0]} Mercury SN 00123'] if self.model.startswith(mask) else []
+
+    def ConnectUSB(self, description):
+        self.description = description
+
+    def CloseConnection(self):
+        self.closed = True
+
+    def ReadGCSCommand(self, command):
+        op = command.split()[0]
+        if op == '*IDN?':
+            return f'PI,{self.model},123,1.0'
+        if op == 'SAI?':
+            return 'X'
+        if op == 'ERR?':
+            return '0'
+        values = {'CST?': self.stage, 'TMN?': 0, 'TMX?': 300, 'SVO?': int(self.servo),
+                  'FRF?': int(self.referenced), 'SPA?': 25, 'VEL?': self.velocity,
+                  'POS?': self.position, 'ONT?': 1}
+        return f'X={values[op]}'
+
+    def GcsCommandset(self, command):
+        self.writes.append(command)
+        op = command.split()[0]
+        if op == 'SVO':
+            self.servo = True
+        if op in ('FRF', 'FPL'):
+            self.referenced = True
+            self.position = 150.0 if op == 'FRF' else 300.0
+        if op == 'MOV':
+            self.position = float(command.split()[-1])
+        if op == 'VEL':
+            self.velocity = float(command.split()[-1])
+
+    def write(self, data):
+        command = data.decode('ascii').strip()
+        if '?' in command:
+            self.reply = (self.ReadGCSCommand(command) + '\n').encode('ascii')
+        else:
+            self.GcsCommandset(command)
+
+    def readline(self):
+        reply, self.reply = self.reply, b''
+        return reply
+
+    close = CloseConnection
+
+
+class PIStageTests(unittest.TestCase):
+    def test_servo_usb_connect_reference_and_move(self):
+        controller = FakeGCS()
+        with patch('backend.drivers.pi_usb.pi_device', return_value=controller) as device:
+            stage = PIServoStage(dict(transport='usb', usb_device='PI C-863 Mercury SN 00123'))
+        self.addCleanup(stage.close)
+        device.assert_called_once_with('C-863.12', '')
+        self.assertEqual(controller.writes, [])
+        self.assertFalse(stage.referenced)
+        self.assertTrue(stage.position_sensor)
+        with self.assertRaises(HardwareError):
+            stage.move_to(135, Event())
+        self.assertEqual(controller.writes, [])
+        stage.reference(Event())
+        self.assertEqual(controller.writes, ['SVO X 1', 'FRF X'])
+        stage.move_to(135, Event())
+        self.assertEqual(stage.position_mm, 135)
+        self.assertEqual(controller.writes[-1], 'MOV X 135')
+        with self.assertRaises(ValueError):
+            stage.move_to(301, Event())
+        self.assertEqual(controller.writes[-1], 'MOV X 135')
+
+    def test_serial_checks_both_models_before_motion(self):
+        for controller in (FakeGCS('C-663.12'), FakeGCS(stage='M-414.32S')):
+            with self.subTest(model=controller.model, stage=controller.stage):
+                with patch('serial.Serial', return_value=controller):
+                    with self.assertRaises(ValueError):
+                        PIServoStage(dict(transport='serial', port='COM3'))
+                self.assertTrue(controller.closed)
+                self.assertEqual(controller.writes, [])
+
+    def test_cancelled_servo_reference_halts_axis(self):
+        controller = FakeGCS()
+        with patch('serial.Serial', return_value=controller):
+            stage = PIServoStage(dict(transport='serial', port='COM3', baudrate=115200))
+        self.addCleanup(stage.close)
+        stop = SimpleNamespace(is_set=lambda: False, wait=lambda timeout: True)
+        with self.assertRaises(AcquisitionCancelled):
+            stage.reference(stop)
+        self.assertEqual(controller.writes, ['SVO X 1', 'FRF X', 'HLT X'])
+        self.assertFalse(stage.referenced)
+
+    def test_legacy_stage_still_references_to_positive_limit(self):
+        controller = FakeGCS('C-663.12', 'M-414.32S')
+        with patch('serial.Serial', return_value=controller):
+            stage = PIStage(dict(transport='serial', port='COM3'))
+        self.addCleanup(stage.close)
+        stage.reference(Event())
+        self.assertEqual(controller.writes, ['SVO X 1', 'FPL X'])
+        self.assertFalse(stage.position_sensor)
+
+    def test_worker_defaults_profiles_and_experiment_metadata(self):
+        folder = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, KERR_STATE_DIR=folder))
+        engine = Engine(Queue())
+        self.addCleanup(shutdown_engine, engine)
+        engine.saved = {'hardware': dict(zero_mm=111, velocity_mm_s=4)}
+        self.assertEqual(engine.devices.status()['stage']['config']['driver'], 'pi_c86312')
+
+        def connect(controller, **config):
+            data = validate_command('device_connect', dict(device='stage', port='COM3', **config))
+            with patch('serial.Serial', return_value=controller):
+                return engine.handle('device_connect', data)['stage']
+
+        servo = FakeGCS()
+        stage = connect(servo)
+        self.assertEqual(stage['controller_model'], 'C-863.12')
+        self.assertEqual(stage['zero_mm'], 150)
+        self.assertEqual(servo.writes, [])
+        request = RunRequest(request_id='test', segments=[dict(start=0, end=1, step=1)])
+        metadata = engine.metadata(request.model_dump(), engine.make_scan_plan(request), 'test', datetime.now(timezone.utc))
+        stage_info = metadata['instrument']['stage']
+        self.assertEqual(stage_info['model'], 'M-414.3PD')
+        self.assertEqual(stage_info['position_source'], 'rotary_encoder')
+        self.assertTrue(stage_info['position_sensor'])
+        engine.stage.reference(Event())
+        servo.position = 140
+        engine.handle('zero', {})
+        engine.handle('stage_velocity', {'velocity_mm_s': 8})
+        engine.handle('device_disconnect', {'device': 'stage'})
+
+        stepper = FakeGCS('C-663.12', 'M-414.32S')
+        stage = connect(stepper, driver='pi_c66312')
+        self.assertEqual(stage['zero_mm'], 111)
+        self.assertEqual(stepper.velocity, 4)
+        engine.handle('device_disconnect', {'device': 'stage'})
+        stage = connect(FakeGCS())
+        self.assertEqual(stage['zero_mm'], 140)
+        self.assertEqual(stage['velocity_mm_s'], 8)
+
+    def test_usb_startup_tries_servo_before_stepper(self):
+        folder = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, KERR_STATE_DIR=folder))
+        engine = Engine(Queue())
+        self.addCleanup(shutdown_engine, engine)
+        models = {'C-863.12': FakeGCS(), 'C-663.12': FakeGCS('C-663.12', 'M-414.32S')}
+        with patch('backend.drivers.pi_usb.pi_device', side_effect=lambda model, dll: models[model]):
+            choices = engine.handle('device_pi_usb', validate_command('device_pi_usb', {}))
+            selected = engine.handle('device_pi_usb', validate_command('device_pi_usb', {'driver': 'pi_c66312'}))
+        self.assertEqual([item['driver'] for item in selected['devices']], ['pi_c66312'])
+        for fail_preferred in (False, True):
+            attempts = []
+
+            def dispatch(command, data, success, failure):
+                if command == 'device_pi_usb':
+                    return success(choices)
+                attempts.append(data['driver'])
+                if data['driver'] == 'pi_c86312' and fail_preferred:
+                    return failure({'message': 'Unconfigured stage'})
+                return success({})
+
+            view = SimpleNamespace(
+                _selected_source='hardware', _auto_connect_results=[], _auto_connecting={'stage'},
+                _on_connecting_changed=lambda: None, show_toast=lambda *args: None,
+                controller=SimpleNamespace(dispatch=dispatch, request_status=lambda: None),
+            )
+            view._auto_connect_next = MethodType(MainWindow._auto_connect_next, view)
+            view._auto_connect_next(['stage'])
+            self.assertEqual(attempts, ['pi_c86312', 'pi_c66312'] if fail_preferred else ['pi_c86312'])
+            self.assertEqual(view._auto_connect_results, ['Delay stage connected'])

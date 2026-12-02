@@ -4,10 +4,11 @@ import re
 from .drivers.sim import SimCamera, SimStage
 from .readout import default_readout
 from .errors import CommandError
-from .drivers.registry import default_registry,SPECTRAL_CONTROLS
+from .drivers.registry import default_registry,SPECTRAL_CONTROLS,PREFERRED_STAGE_DRIVER
 from .models import SpectrographConfig
 
 NAMES=('stage','camera','spectrometer')
+DEFAULT_DRIVERS={'stage':PREFERRED_STAGE_DRIVER,'camera':'andor_sdk2','spectrometer':'oriel_77400_manual'}
 CONNECTION_DEFAULTS=dict(port='',baudrate=38400,axis='',camera_index=0,dll_directory='',pi_dll='',usb_device='',resource='')
 
 
@@ -41,9 +42,8 @@ class DeviceConnections:
     def __init__(self,factories=None,registry=None):
         self.registry=registry or default_registry();self.factories=factories
         self.mode='hardware';self.camera=OfflineCamera();self.stage=OfflineStage();self.spectrometer=None
-        defaults={'stage':'pi_c66312','camera':'andor_sdk2','spectrometer':'oriel_77400_manual'}
         self.links={}
-        for name,identifier in defaults.items():
+        for name,identifier in DEFAULT_DRIVERS.items():
             driver=self.registry.get(identifier)
             self.links[name]=dict(connected=False,state='disconnected',config=dict(CONNECTION_DEFAULTS,driver=identifier,**deepcopy(driver.defaults)),
                                   identity=None,error=None,reported_settings=None,capabilities=dict(manual=driver.manual,controls=[]))
@@ -90,7 +90,7 @@ class DeviceConnections:
     def connect(self,name,config):
         if self.mode!='hardware':raise CommandError('Switch to Hardware mode to configure real devices')
         if name not in NAMES:raise ValueError('Unknown device')
-        default={'stage':'pi_c66312','camera':'andor_sdk2','spectrometer':'oriel_77400_manual'}[name]
+        default=DEFAULT_DRIVERS[name]
         if name=='spectrometer' and config.get('port') and not config.get('driver'):default='spectrometer_serial_reserved'
         driver=self.registry.get(config.get('driver') or default,name)
         cfg=dict(CONNECTION_DEFAULTS);cfg.update(driver.defaults);cfg.update({k:v for k,v in config.items() if v is not None});cfg['driver']=driver.id

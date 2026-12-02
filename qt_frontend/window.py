@@ -634,7 +634,7 @@ class MainWindow(QMainWindow):
         self.velocity_field = field('Speed', self.velocity_edit, 'mm/s')
         self.reference_button = QPushButton('Reference')
         self.reference_button.setObjectName('stageReference')
-        self.reference_button.setToolTip('Activate the motor and reference at the positive limit switch')
+        self.reference_button.setToolTip('Reference the delay stage')
         self.reference_button.clicked.connect(self._reference_stage)
         self._reg('stageReference', self.reference_button, False)
         self._set_icon(self.reference_button, 'home')
@@ -664,7 +664,7 @@ class MainWindow(QMainWindow):
         reference_layout = QVBoxLayout(reference_box)
         reference_layout.setContentsMargins(0, 0, 0, 0)
         reference_layout.setSpacing(4)
-        reference_caption = QLabel('Positive limit')
+        reference_caption = self.reference_caption = QLabel('Reference point')
         reference_caption.setProperty('muted', True)
         reference_layout.addWidget(reference_caption)
         reference_layout.addWidget(self.reference_button)
@@ -2319,7 +2319,8 @@ class MainWindow(QMainWindow):
             self.detector_connection.set_parts([('simulated', 'Simulated')])
             return
         stage = state('stage')
-        self.stage_connection.set_parts([(stage, {'connecting': 'Connecting…', 'connected': 'C-663.12'}.get(stage, 'Connect…'))])
+        controller_model = (snapshot.get('stage') or {}).get('controller_model')
+        self.stage_connection.set_parts([(stage, {'connecting': 'Connecting…', 'connected': controller_model or 'Connected'}.get(stage, 'Connect…'))])
         self.stage_connection.setToolTip((devices.get('stage') or {}).get('error') or 'Delay stage connection')
         spectrometer = devices.get('spectrometer') or {}
         manual = spectrometer.get('state') == 'manual'
@@ -2364,12 +2365,26 @@ class MainWindow(QMainWindow):
         connected = lambda result: done('connected')
         if family == 'stage':
             def found(result):
-                items = result.get('devices', []) if isinstance(result, dict) else (result or [])
-                if not items:
-                    return done('not found')
-                first = items[0]
-                usb_device = (first.get('serial') or first.get('id')) if isinstance(first, dict) else first
-                self.controller.dispatch('device_connect', {'device': 'stage', 'driver': 'pi_c66312', 'transport': 'usb', 'usb_device': str(usb_device), 'pi_dll': '', 'axis': '1'}, success=connected, failure=failed)
+                # USB discovery returns candidates in driver priority order.
+                candidates = iter(result.get('devices', []))
+                errors = []
+
+                def try_next():
+                    if self._selected_source != 'hardware':
+                        return self._auto_connect_next(rest)
+                    candidate = next(candidates, None)
+                    if candidate is None:
+                        return failed(errors[0]) if errors else done('not found')
+                    self.controller.dispatch(
+                        'device_connect', {'device': 'stage', 'driver': candidate['driver'],
+                                           'transport': 'usb', 'usb_device': candidate['id']},
+                        success=connected, failure=try_fallback)
+
+                def try_fallback(payload):
+                    errors.append(payload)
+                    try_next()
+
+                try_next()
             self.controller.dispatch('device_pi_usb', {'pi_dll': ''}, success=found, failure=failed)
         else:
             def found(result):
@@ -2441,6 +2456,10 @@ class MainWindow(QMainWindow):
             self._connecting_shown = self._connecting_now()
             self._refresh_connection_buttons()
             stage = snapshot.get('stage') or {}
+            target = stage.get('reference_target')
+            self.reference_button.setToolTip(f'Activate the motor and reference at the {target}' if target else 'Reference the delay stage')
+            self.reference_caption.setText({'positive limit switch': 'Positive limit',
+                                            'reference switch': 'Reference switch'}.get(target, 'Reference point'))
             delay = stage.get('delay_ps')
             if delay is None:
                 delay = stage.get('controller_reported_delay_ps')

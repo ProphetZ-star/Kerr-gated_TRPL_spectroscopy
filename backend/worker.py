@@ -172,13 +172,22 @@ class Engine:
         '''Keep the current source's settings for the next session. Settings of a device that is not connected keep
         their last saved values.'''
         mode=self.devices.mode;entry=dict(self.saved.get(mode,{}))
-        entry.update(zero_mm=self.zero,delay_sign=self.delay_sign)
+        entry['delay_sign']=self.delay_sign
+        if mode=='simulation':
+            entry['zero_mm']=self.zero
         if self.devices.connected('camera'):
             camera=self.camera
             entry.update(exposure_s=camera.exposure_s,readout=dict(camera.readout),target_c=camera.target_c,
                          preamp_index=getattr(camera,'preamp_index',0),speed_index=getattr(camera,'speed_index',0))
-        if self.devices.connected('stage') and _number(getattr(self.stage,'velocity_mm_s',None)):
-            entry['velocity_mm_s']=self.stage.velocity_mm_s
+        if self.devices.connected('stage'):
+            velocity=_number(getattr(self.stage,'velocity_mm_s',None))
+            if mode=='hardware':
+                driver=self.devices.links['stage']['config']['driver']
+                profiles=dict(entry.get('stage_profiles',{}))
+                profiles[driver]=dict(zero_mm=self.zero,velocity_mm_s=velocity)
+                entry['stage_profiles']=profiles
+            elif velocity:
+                entry['velocity_mm_s']=velocity
         self.saved[mode]=entry
         try:save_settings(self.saved);self.settings_warning=None
         except (OSError,ValueError) as exc:self.settings_warning=f'Settings not saved: {exc}'
@@ -189,7 +198,9 @@ class Engine:
         saved=self.saved.get(self.devices.mode,{});skipped=[]
         def attempt(label,action):
             try:action()
-            except HardwareError:raise
+            except HardwareError as exc:
+                if exc.link:raise
+                skipped.append(f'{label} ({exc})')
             except Exception as exc:skipped.append(f'{label} ({exc})')
         if device=='camera' and self.devices.connected('camera'):
             camera=self.camera
@@ -205,8 +216,20 @@ class Engine:
                 attempt('cooling target',lambda:camera.set_cooling(camera.cooler_on,_number(saved['target_c'])))
             with self.lock:
                 self.latest=None;self.latest_version+=1;self.background=None;self.latest_axis=self.live_axis();self.revision+=1
-        if device=='stage' and self.devices.connected('stage') and _number(saved.get('velocity_mm_s')):
-            attempt('stage speed',lambda:self.stage.set_velocity(_number(saved['velocity_mm_s'])))
+        if device=='stage' and self.devices.connected('stage'):
+            if self.devices.mode=='hardware':
+                driver=self.devices.links['stage']['config']['driver']
+                # Before C-863 support, the hardware-level speed and zero belonged to the C-663 only.
+                legacy=saved if driver=='pi_c66312' else {}
+                saved=saved.get('stage_profiles',{}).get(driver,legacy)
+                low,high=self.stage_limits()
+                zero=_number(saved.get('zero_mm'),(low+high)/2)
+                with self.lock:
+                    self.zero=zero if low<=zero<=high else (low+high)/2
+                    self.zero_version+=1
+            speed=_number(saved.get('velocity_mm_s'))
+            if speed:
+                attempt('stage speed',lambda:self.stage.set_velocity(speed))
             with self.lock:self.revision+=1
         return skipped
 
@@ -251,6 +274,8 @@ class Engine:
                     max_velocity_mm_s=getattr(self.stage,'max_velocity_mm_s',None) if connected else None,
                     referenced=bool(getattr(self.stage,'referenced',True)) if connected else None,
                     controller_reported_mm=self.stage.position_mm if connected else None,
+                    controller_model=getattr(self.stage,'controller_model',None) if connected else None,
+                    reference_target='positive limit switch' if simulated else getattr(self.stage,'reference_target',None),
                     position_source='simulated_controller' if simulated else getattr(self.stage,'position_source','controller') if connected else 'unavailable',
                     position_sensor=bool(getattr(self.stage,'position_sensor',False)),
                     delay_ps=self.to_delay(self.stage.position_mm) if connected else None,
@@ -277,8 +302,7 @@ class Engine:
         self.devices.require(*needed)
         if name in ('move','run') and not getattr(self.stage,'referenced',True):
             raise CommandError('Reference the delay stage before moving it')
-        # Before referencing, the stage's step counter is not its real position: a t0 set then would replace the saved one
-        # with a meaningless value.
+        # Until referenced, the reported position does not establish an absolute optical delay.
         if name=='zero' and not getattr(self.stage,'referenced',True):
             raise CommandError('Reference the delay stage before setting t0')
 
@@ -484,7 +508,8 @@ class Engine:
                               created_utc=created.isoformat(),ended_utc=None,terminal_status=None,completed_rounds=0),
                     instrument=dict(
                         camera=schema.pick(camera,schema.INSTRUMENT['camera']),
-                        stage=dict(model='PI M-414.32S',controller_model=getattr(self.stage,'controller_model',None),
+                        stage=dict(model=getattr(self.stage,'stage_model','PI M-414.32S' if self.devices.mode=='simulation' else None),
+                                   controller_model=stage['controller_model'],
                                    controller_identity=links['stage']['identity'],velocity_mm_s=stage['velocity_mm_s'],referenced=stage['referenced'],
                                    position_source=stage['position_source'],position_sensor=stage['position_sensor']),
                         spectrometer=dict(driver=spectrometer['config'].get('driver'),model=spectrometer['config'].get('model'),
@@ -838,7 +863,7 @@ class Engine:
             self.idle(devices=False)
             if self.devices.connected('stage'):raise CommandError('Disconnect the stage before finding USB controllers')
             from .drivers.pi_usb import usb_choices
-            return usb_choices(data.get('pi_dll',''))
+            return usb_choices(data.get('pi_dll',''),data.get('driver',''))
         if name=='device_cameras':
             self.idle(devices=False)
             if self.devices.connected('camera'):raise CommandError('Disconnect the CCD before scanning SDK2 cameras')
