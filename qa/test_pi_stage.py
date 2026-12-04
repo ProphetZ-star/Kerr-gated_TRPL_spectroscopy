@@ -46,7 +46,7 @@ class FakeGCS:
             return '0'
         values = {'CST?': self.stage, 'TMN?': 0, 'TMX?': 300, 'SVO?': int(self.servo),
                   'FRF?': int(self.referenced), 'SPA?': 25, 'VEL?': self.velocity,
-                  'POS?': self.position, 'ONT?': 1}
+                  'POS?': self.position, 'MOV?': getattr(self, 'commanded', self.position), 'ONT?': 1}
         return f'X={values[op]}'
 
     def GcsCommandset(self, command):
@@ -58,7 +58,7 @@ class FakeGCS:
             self.referenced = True
             self.position = 150.0 if op == 'FRF' else 300.0
         if op == 'MOV':
-            self.position = float(command.split()[-1])
+            self.position = self.commanded = float(command.split()[-1])
         if op == 'VEL':
             self.velocity = float(command.split()[-1])
 
@@ -133,6 +133,25 @@ class PIStageTests(unittest.TestCase):
         settling = [value for value in shown if value is not None and 124.99 < value < 125.0]
         self.assertGreaterEqual(len(settling), 2, shown)
         self.assertEqual(settling, sorted(settling), shown)
+
+    def test_servo_move_waits_for_the_target_count_not_one_short(self):
+        # The controller rounds 125.0003 mm to the 0.5 um count 125.0005 (MOV?). After ON TARGET the encoder sits one
+        # count short for a while before the servo pulls it in: that is not yet the end position.
+        controller = FakeGCS()
+        approach = iter([125.0] * 12 + [125.0005])
+        def read(self, command, base=FakeGCS.ReadGCSCommand):
+            if command.startswith('POS?') and self.writes and self.writes[-1].startswith('MOV'):
+                self.position = next(approach, 125.0005)
+            return base(self, command)
+        def commandset(self, command, base=FakeGCS.GcsCommandset):
+            base(self, command)
+            if command.startswith('MOV'):self.commanded = 125.0005; self.position = 125.0
+        controller.ReadGCSCommand = MethodType(read, controller); controller.GcsCommandset = MethodType(commandset, controller)
+        with patch('serial.Serial', return_value=controller):
+            stage = PIServoStage(dict(transport='serial', port='COM3', baudrate=115200))
+            stage.referenced = True; stage.motor_on = True; controller.servo = True; controller.referenced = True
+            stage.move_to(125.0003, Event())
+        self.assertAlmostEqual(stage.position_mm, 125.0005, places=6)
 
     def test_velocity_capped_at_the_stage_datasheet_maximum(self):
         # Controller limit (SPA 0xA) set to 100 mm/s on both: the stepper M-414.32S must still stop at 6 mm/s.

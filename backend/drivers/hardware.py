@@ -424,10 +424,11 @@ class PIStage:
         if reference_velocity is None:return max(600.,self.travel_timeout(travel))
         return 30+1.5*travel/max(min(reference_velocity,self.velocity_mm_s),1e-3)
 
-    # After ON TARGET: how close to the target the axis must come (one encoder count of the M-414.3PD), and how long
-    # to wait for it before taking the position as it is.
-    SETTLE_MM=6e-4
-    SETTLE_S=2.0
+    # After ON TARGET: how close to the controller's target the axis must come (half an encoder count of the M-414.3PD,
+    # 0.5 um: it must sit on the target count itself, not one count short, where the servo is still pulling it in), and
+    # how long to wait for it before taking the position as it is.
+    SETTLE_MM=2.5e-4
+    SETTLE_S=3.0
 
     def settle_at(self,target,stop):
         '''POS? once the axis is at rest: three readings 50 ms apart within STILL_MM of each other and within SETTLE_MM
@@ -446,6 +447,15 @@ class PIStage:
             if time.monotonic()>deadline and (still or len(readings)>=3):return readings[-1]
             if stop.wait(.05):raise AcquisitionCancelled()
             readings.append(read())
+
+    def commanded_target(self,target):
+        '''The target as the controller holds it (MOV?): an encoder controller rounds it to whole counts, and that count
+        is where the axis comes to rest. A stepper needs no settling, so it is not asked.'''
+        if not self.position_sensor:return target
+        try:commanded=self.value('MOV?')
+        except HardwareError:return target
+        # Anything but a rounding of this target (an odd reply) is ignored rather than waited for.
+        return commanded if abs(commanded-target)<=1e-3 else target
 
     def settled_position(self,stop,deadline):
         '''POS? once three readings 50 ms apart agree.'''
@@ -506,6 +516,7 @@ class PIStage:
             self.send(f'MOV {self.axis} {target:.12g}')
             error=self.query('ERR?')
             if error!='0':raise HardwareError('stage','PI rejected the move; check controller configuration'+pi_error(error),link=False)
+            commanded=self.commanded_target(target)
             last=self.position_mm;still_since=time.monotonic()
             while True:
                 if stop.is_set():raise AcquisitionCancelled()
@@ -520,7 +531,7 @@ class PIStage:
                 if self.value('ONT?'):
                     # ONT? can come before the axis is at rest (a servo controller with no settling window reports
                     # it when the motion profile ends, the stage still catching up a few um): wait for it to settle.
-                    self.position_mm=self.settle_at(target,stop)
+                    self.position_mm=self.settle_at(commanded,stop)
                     if abs(self.position_mm-target)>.01:
                         raise HardwareError('stage',f'PI stopped outside the requested position ({self.position_mm:.4f} mm, '
                                             f'target {target:.4f} mm)',link=False)
