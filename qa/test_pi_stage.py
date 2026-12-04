@@ -278,6 +278,38 @@ class PIStageTests(unittest.TestCase):
         self.assertEqual(stage['zero_mm'], 140)
         self.assertEqual(stage['velocity_mm_s'], 8)
 
+    def test_relative_steps_do_not_add_up_the_encoder_rounding(self):
+        # The C-863 rounds every target to its 0.5 um grid: +1 ps (299.79 counts) is moved as 300 counts. Stepping from
+        # the position reached would add 0.69 fs per click; stepping from the last target keeps within half a count.
+        folder = self.enterContext(TemporaryDirectory())
+        self.enterContext(patch.dict(os.environ, KERR_STATE_DIR=folder))
+        engine = Engine(Queue())
+        self.addCleanup(shutdown_engine, engine)
+        controller = FakeGCS()
+        def commandset(self, command, base=FakeGCS.GcsCommandset):
+            base(self, command)
+            if command.startswith('MOV'):self.position = self.commanded = round(self.commanded * 2000) / 2000
+        controller.GcsCommandset = MethodType(commandset, controller)
+        data = validate_command('device_connect', dict(device='stage', port='COM3'))
+        with patch('serial.Serial', return_value=controller):
+            engine.handle('device_connect', data)
+        engine.stage.reference(Event())
+        engine.handle('zero', {})
+        ids = iter(range(1000))
+        def move(delay, relative):
+            request = dict(delay_ps=delay, relative=relative, request_id=f'move-{next(ids)}')   # a repeated id is a retry
+            engine.handle('move', validate_command('move', request))
+            engine.job.join(5)
+            return engine.to_delay(engine.stage.position_mm)
+        for _ in range(100):
+            reached = move(1, True)
+        self.assertAlmostEqual(reached, 100, delta=0.0017)    # half a count; adding up would give 100.069
+        # A move made elsewhere (here an absolute one) is the new start; so is a stage that no longer stands there.
+        self.assertAlmostEqual(move(10.5, False), 10.5, delta=0.0017)
+        self.assertAlmostEqual(move(0.1, True), 10.6, delta=0.0017)
+        controller.position = engine.stage.position_mm = engine.to_mm(20.0)
+        self.assertAlmostEqual(move(1, True), 21.0, delta=0.0017)
+
     def test_usb_startup_tries_servo_before_stepper(self):
         folder = self.enterContext(TemporaryDirectory())
         self.enterContext(patch.dict(os.environ, KERR_STATE_DIR=folder))

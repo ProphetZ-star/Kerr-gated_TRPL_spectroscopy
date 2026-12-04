@@ -138,6 +138,7 @@ class Engine:
     def __init__(self, events, device_factories=None):
         self.events=events;self.lock=RLock();self.seq=0;self.session=uuid.uuid4().hex
         self.devices=DeviceConnections(device_factories);self.zero_version=1
+        self.requested_move=None
         self.saved=load_settings();self.settings_warning=None
         hardware=self.saved.get('hardware',{})
         self.zero=_number(hardware.get('zero_mm'),150.0)
@@ -242,6 +243,24 @@ class Engine:
         return 0.0 if abs(delay)<1e-6 else delay
 
     def to_mm(self,delay_ps):return delay_to_mm(delay_ps,self.zero,self.delay_sign)
+
+    # How far the stage may stand from the last move's target and still count as standing on it: an encoder controller
+    # rounds every target to its grid (0.5 um on the M-414.3PD), so the stage is within half a count of it.
+    REQUESTED_MOVE_MM=3e-4
+
+    def move_target(self,data):
+        '''Stage target for a move command. A relative step starts from the delay last asked for while the stage still
+        stands where that request put it, not from the position reached: that position is the target rounded to the
+        encoder grid, and starting from it adds the rounding at every click (+1 ps = 299.79 counts, moved as 300).'''
+        base=self.to_delay(self.stage.position_mm)
+        last=self.requested_move
+        if (data['relative'] and last and last['zero_version']==self.zero_version
+                and abs(self.stage.position_mm-last['target_mm'])<=self.REQUESTED_MOVE_MM):
+            base=last['delay_ps']
+        wanted=base+data['delay_ps'] if data['relative'] else data['delay_ps']
+        target=self.to_mm(wanted);self.check_reach(target,wanted);self.stage.duration(target)
+        self.requested_move=dict(delay_ps=wanted,target_mm=target,zero_version=self.zero_version)
+        return target
 
     def stage_limits(self):
         return (self.stage.lower,self.stage.upper) if self.devices.mode=='hardware' and self.devices.connected('stage') else (0.,300.)
@@ -711,10 +730,7 @@ class Engine:
         if self.job.is_alive():raise CommandError('Preview did not stop; retry after stopping it')
         try:
             if name=='move':
-                current=self.to_delay(self.stage.position_mm)
-                wanted=current+data['delay_ps'] if data['relative'] else data['delay_ps']
-                target=self.to_mm(wanted);self.check_reach(target,wanted)
-                self.stage.duration(target);self.preview_moving=True
+                target=self.move_target(data);self.preview_moving=True
                 self.launch('preview',self.preview_move,target)
                 return dict(accepted=True)
             return self._handle(name,data)
@@ -921,10 +937,7 @@ class Engine:
         if name=='stage_reference':
             self.launch('move',self.reference_stage);return dict(accepted=True)
         if name=='move':
-            current=self.to_delay(self.stage.position_mm)
-            wanted=current+data['delay_ps'] if data['relative'] else data['delay_ps']
-            target=self.to_mm(wanted);self.check_reach(target,wanted)
-            self.stage.duration(target);self.launch('move',self.move,target);return dict(accepted=True)
+            target=self.move_target(data);self.launch('move',self.move,target);return dict(accepted=True)
         if name=='delay_direction':
             self.idle()
             sign=-1 if int(data['sign'])<0 else 1
